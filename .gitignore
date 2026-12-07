@@ -1,0 +1,20 @@
+# macOS & SwiftPM
+.DS_Store
+.build/
+.swiftpm/
+*.xcodeproj
+*.xcworkspace
+DerivedData/
+xcuserdata/
+
+# Build & Installer Outputs
+Wallpaper4x.app/
+dist/
+*.pkg
+*.dmg
+
+# Local Python / Agent scratch
+.venv/
+__pycache__/
+*.pyc
+tmp/

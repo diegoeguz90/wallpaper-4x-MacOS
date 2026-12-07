@@ -1,0 +1,206 @@
+import Foundation
+import CoreML
+
+public struct AIModelDescriptor: Identifiable, Hashable, Sendable {
+    public let id: String
+    public let displayName: String
+    public let subtitle: String
+    public let filename: String
+    public let downloadURL: URL
+    public let scaleFactor: Int
+    public let approxSizeMB: Int
+    public let bestFor: String
+
+    public static let catalog: [AIModelDescriptor] = [
+        AIModelDescriptor(
+            id: "realesrgan-x4v3",
+            displayName: "RealESRGAN x4v3",
+            subtitle: "Fast general-purpose 4x super-resolution",
+            filename: "RealESRGAN-x4v3.mlpackage.zip",
+            downloadURL: URL(string: "https://huggingface.co/VincentGOURBIN/RealESRGAN-CoreML/resolve/main/RealESRGAN-x4v3.mlpackage.zip")!,
+            scaleFactor: 4,
+            approxSizeMB: 10,
+            bestFor: "Photos, landscapes, fast 4K/5K upscaling"
+        ),
+        AIModelDescriptor(
+            id: "realesrgan-x4v3-denoise",
+            displayName: "RealESRGAN x4v3 Denoise",
+            subtitle: "4x super-resolution with noise reduction",
+            filename: "RealESRGAN-x4v3-denoise.mlpackage.zip",
+            downloadURL: URL(string: "https://huggingface.co/VincentGOURBIN/RealESRGAN-CoreML/resolve/main/RealESRGAN-x4v3-denoise.mlpackage.zip")!,
+            scaleFactor: 4,
+            approxSizeMB: 10,
+            bestFor: "Compressed JPEGs, noisy wallpapers"
+        ),
+        AIModelDescriptor(
+            id: "realesrgan-x4plus",
+            displayName: "RealESRGAN x4plus",
+            subtitle: "RRDBNet 23-block high-fidelity 4x upscaler",
+            filename: "RealESRGAN-x4plus.mlpackage.zip",
+            downloadURL: URL(string: "https://huggingface.co/VincentGOURBIN/RealESRGAN-CoreML/resolve/main/RealESRGAN-x4plus.mlpackage.zip")!,
+            scaleFactor: 4,
+            approxSizeMB: 31,
+            bestFor: "Maximum detail & texture fidelity"
+        ),
+        AIModelDescriptor(
+            id: "realesrgan-ultrasharp",
+            displayName: "RealESRGAN UltraSharp",
+            subtitle: "Crisp architectural & digital art 4x",
+            filename: "RealESRGAN-UltraSharp.mlpackage.zip",
+            downloadURL: URL(string: "https://huggingface.co/VincentGOURBIN/RealESRGAN-CoreML/resolve/main/RealESRGAN-UltraSharp.mlpackage.zip")!,
+            scaleFactor: 4,
+            approxSizeMB: 31,
+            bestFor: "3D renders, digital art, anime, sharp wallpapers"
+        )
+    ]
+}
+
+@MainActor
+public final class CoreMLModelManager: ObservableObject {
+    public static let shared = CoreMLModelManager()
+
+    @Published public var installedModelIDs: Set<String> = []
+    @Published public var customModelURL: URL?
+    @Published public var activeModelID: String = "realesrgan-x4v3"
+    @Published public var downloadProgress: [String: Double] = [:]
+    @Published public var statusMessage: String = ""
+
+    public let modelsDirectory: URL
+
+    private init() {
+        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+        self.modelsDirectory = appSupport.appendingPathComponent("Wallpaper4x/Models", isDirectory: true)
+        try? FileManager.default.createDirectory(at: modelsDirectory, withIntermediateDirectories: true)
+        refreshInstalledModels()
+    }
+
+    public func refreshInstalledModels() {
+        var found: Set<String> = []
+        for item in AIModelDescriptor.catalog {
+            if compiledModelURL(for: item.id) != nil || mlpackageURL(for: item.id) != nil {
+                found.insert(item.id)
+            }
+        }
+        installedModelIDs = found
+        if !found.contains(activeModelID), let first = found.first {
+            activeModelID = first
+        }
+    }
+
+    public func mlpackageURL(for modelID: String) -> URL? {
+        let dir = modelsDirectory.appendingPathComponent(modelID, isDirectory: true)
+        guard let contents = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else {
+            return nil
+        }
+        return contents.first(where: { $0.pathExtension == "mlpackage" || $0.pathExtension == "mlmodel" })
+    }
+
+    public func compiledModelURL(for modelID: String) -> URL? {
+        let dir = modelsDirectory.appendingPathComponent(modelID, isDirectory: true)
+        guard let contents = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else {
+            return nil
+        }
+        return contents.first(where: { $0.pathExtension == "mlmodelc" })
+    }
+
+    public func loadActiveMLModel() async throws -> MLModel? {
+        if activeModelID == "custom", let customURL = customModelURL {
+            return try await compileAndLoad(at: customURL, cacheDir: modelsDirectory.appendingPathComponent("custom", isDirectory: true))
+        }
+
+        if let compiled = compiledModelURL(for: activeModelID) {
+            return try await Task.detached(priority: .userInitiated) {
+                let config = MLModelConfiguration()
+                config.computeUnits = .all // Apple Neural Engine + GPU + CPU
+                return try MLModel(contentsOf: compiled, configuration: config)
+            }.value
+        }
+
+        if let pkg = mlpackageURL(for: activeModelID) {
+            let dir = modelsDirectory.appendingPathComponent(activeModelID, isDirectory: true)
+            return try await compileAndLoad(at: pkg, cacheDir: dir)
+        }
+
+        return nil
+    }
+
+    private func compileAndLoad(at sourceURL: URL, cacheDir: URL) async throws -> MLModel {
+        try await Task.detached(priority: .userInitiated) {
+            try FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+            let compiledDest = cacheDir.appendingPathComponent(sourceURL.deletingPathExtension().lastPathComponent + ".mlmodelc")
+            if !FileManager.default.fileExists(atPath: compiledDest.path) {
+                let tempCompiled = try await MLModel.compileModel(at: sourceURL)
+                try? FileManager.default.removeItem(at: compiledDest)
+                try FileManager.default.moveItem(at: tempCompiled, to: compiledDest)
+            }
+            let config = MLModelConfiguration()
+            config.computeUnits = .all
+            return try MLModel(contentsOf: compiledDest, configuration: config)
+        }.value
+    }
+
+    public func downloadModel(_ descriptor: AIModelDescriptor) async throws {
+        downloadProgress[descriptor.id] = 0.05
+        statusMessage = "Downloading \(descriptor.displayName)..."
+
+        let (tempZipURL, response) = try await URLSession.shared.download(from: descriptor.downloadURL)
+        if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+            downloadProgress[descriptor.id] = nil
+            throw NSError(domain: "Wallpaper4x", code: http.statusCode, userInfo: [
+                NSLocalizedDescriptionKey: "Download failed with HTTP \(http.statusCode)"
+            ])
+        }
+
+        downloadProgress[descriptor.id] = 0.65
+        statusMessage = "Extracting & compiling for Apple Neural Engine..."
+
+        let targetDir = modelsDirectory.appendingPathComponent(descriptor.id, isDirectory: true)
+        try? FileManager.default.removeItem(at: targetDir)
+        try FileManager.default.createDirectory(at: targetDir, withIntermediateDirectories: true)
+
+        // Use macOS built-in ditto to unzip .mlpackage cleanly
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
+        process.arguments = ["-xk", tempZipURL.path, targetDir.path]
+        try process.run()
+        process.waitUntilExit()
+        try? FileManager.default.removeItem(at: tempZipURL)
+
+        guard process.terminationStatus == 0 else {
+            downloadProgress[descriptor.id] = nil
+            throw NSError(domain: "Wallpaper4x", code: Int(process.terminationStatus), userInfo: [
+                NSLocalizedDescriptionKey: "Failed to unzip model archive."
+            ])
+        }
+
+        downloadProgress[descriptor.id] = 0.85
+
+        // Pre-compile for ANE so first inference is instant
+        if let pkg = mlpackageURL(for: descriptor.id) {
+            _ = try await compileAndLoad(at: pkg, cacheDir: targetDir)
+        }
+
+        downloadProgress[descriptor.id] = nil
+        refreshInstalledModels()
+        activeModelID = descriptor.id
+        statusMessage = "\(descriptor.displayName) ready on Neural Engine."
+    }
+
+    public func importCustomModel(url: URL) async throws {
+        let dir = modelsDirectory.appendingPathComponent("custom", isDirectory: true)
+        try? FileManager.default.removeItem(at: dir)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let dest = dir.appendingPathComponent(url.lastPathComponent)
+        try FileManager.default.copyItem(at: url, to: dest)
+        customModelURL = dest
+        activeModelID = "custom"
+        _ = try await compileAndLoad(at: dest, cacheDir: dir)
+        statusMessage = "Custom CoreML model ready."
+    }
+
+    public func deleteModel(_ modelID: String) {
+        let dir = modelsDirectory.appendingPathComponent(modelID, isDirectory: true)
+        try? FileManager.default.removeItem(at: dir)
+        refreshInstalledModels()
+    }
+}
