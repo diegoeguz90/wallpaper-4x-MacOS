@@ -10,6 +10,12 @@ public struct ComparisonCanvas: View {
     let bokehMode: BokehMode
     @Binding var focusPointX: Float
     @Binding var focusPointY: Float
+    let isEraserActive: Bool
+    let eraserBrushRadius: Float
+    @Binding var eraserStrokes: [EraserStroke]
+    let autoMaskPreview: NSImage?
+    let isVisionSelectMode: Bool
+    let onVisionSelectTap: ((CGPoint) -> Void)?
     let onDropURL: (URL) -> Void
     let onOpenPicker: () -> Void
 
@@ -18,6 +24,7 @@ public struct ComparisonCanvas: View {
     @State private var panOffset: CGSize = .zero
     @State private var lastPanOffset: CGSize = .zero
     @State private var isDropTargeted = false
+    @State private var activeStrokePoints: [CGPoint] = []
 
     public var body: some View {
         ZStack {
@@ -26,13 +33,14 @@ public struct ComparisonCanvas: View {
             if let original = originalImage {
                 GeometryReader { geo in
                     let canvasSize = geo.size
-                    let displayImage = processedImage ?? original
+                    let displayImage = isEraserActive ? original : (processedImage ?? original)
+                    let fitRect = imageFitRect(for: original.size, in: canvasSize)
 
                     ZStack {
                         // Checkerboard / dark studio backdrop
                         Color(white: 0.08)
 
-                        // After (Processed) Layer
+                        // After (Processed) Layer — or Working Source when Eraser is active
                         Image(nsImage: displayImage)
                             .resizable()
                             .aspectRatio(contentMode: .fit)
@@ -41,7 +49,7 @@ public struct ComparisonCanvas: View {
                             .offset(panOffset)
 
                         // Before (Original) Layer clipped to splitRatio
-                        if processedImage != nil {
+                        if !isEraserActive, processedImage != nil {
                             Image(nsImage: original)
                                 .resizable()
                                 .aspectRatio(contentMode: .fit)
@@ -83,8 +91,35 @@ public struct ComparisonCanvas: View {
                             )
                         }
 
+                        // Smart Eraser Mask Overlay (Auto-Mask + Brush Strokes)
+                        if isEraserActive {
+                            ZStack {
+                                if let autoMask = autoMaskPreview {
+                                    Image(nsImage: autoMask)
+                                        .resizable()
+                                        .frame(width: fitRect.width, height: fitRect.height)
+                                        .colorMultiply(.red)
+                                        .opacity(0.45)
+                                }
+
+                                Canvas { ctx, size in
+                                    let minDim = min(size.width, size.height)
+                                    for stroke in eraserStrokes {
+                                        drawStroke(stroke.points, radius: CGFloat(stroke.normalizedRadius) * minDim, in: &ctx, size: size)
+                                    }
+                                    if !activeStrokePoints.isEmpty {
+                                        drawStroke(activeStrokePoints, radius: CGFloat(eraserBrushRadius) * minDim, in: &ctx, size: size)
+                                    }
+                                }
+                                .frame(width: fitRect.width, height: fitRect.height)
+                            }
+                            .scaleEffect(zoomScale)
+                            .offset(panOffset)
+                            .allowsHitTesting(false)
+                        }
+
                         // Radial / Tilt-Shift Focus Target Overlay
-                        if bokehMode == .radial || bokehMode == .tiltShift {
+                        if !isEraserActive, bokehMode == .radial || bokehMode == .tiltShift {
                             Circle()
                                 .strokeBorder(Color.yellow.opacity(0.9), style: StrokeStyle(lineWidth: 2, dash: [4, 3]))
                                 .background(Circle().fill(Color.yellow.opacity(0.15)))
@@ -98,9 +133,13 @@ public struct ComparisonCanvas: View {
                     }
                     .contentShape(Rectangle())
                     .gesture(
-                        DragGesture()
+                        DragGesture(minimumDistance: isEraserActive ? 0 : 4)
                             .onChanged { value in
-                                if zoomScale > 1.01 {
+                                if isEraserActive && !isVisionSelectMode {
+                                    if let pt = normalizedImagePoint(from: value.location, fitRect: fitRect, canvasSize: canvasSize) {
+                                        activeStrokePoints.append(pt)
+                                    }
+                                } else if zoomScale > 1.01 {
                                     panOffset = CGSize(
                                         width: lastPanOffset.width + value.translation.width,
                                         height: lastPanOffset.height + value.translation.height
@@ -108,11 +147,22 @@ public struct ComparisonCanvas: View {
                                 }
                             }
                             .onEnded { _ in
-                                lastPanOffset = panOffset
+                                if isEraserActive && !isVisionSelectMode {
+                                    if !activeStrokePoints.isEmpty {
+                                        eraserStrokes.append(EraserStroke(points: activeStrokePoints, normalizedRadius: eraserBrushRadius))
+                                        activeStrokePoints = []
+                                    }
+                                } else {
+                                    lastPanOffset = panOffset
+                                }
                             }
                     )
                     .onTapGesture { location in
-                        if bokehMode == .radial || bokehMode == .tiltShift {
+                        if isEraserActive && isVisionSelectMode {
+                            if let pt = normalizedImagePoint(from: location, fitRect: fitRect, canvasSize: canvasSize) {
+                                onVisionSelectTap?(pt)
+                            }
+                        } else if !isEraserActive, bokehMode == .radial || bokehMode == .tiltShift {
                             focusPointX = Float(min(max(location.x / max(1, canvasSize.width), 0.05), 0.95))
                             focusPointY = Float(min(max(location.y / max(1, canvasSize.height), 0.05), 0.95))
                         }
@@ -210,7 +260,12 @@ public struct ComparisonCanvas: View {
                 .foregroundColor(abs(zoomScale - CGFloat(factor)) < 0.05 ? .accentColor : .primary)
             }
 
-            if bokehMode == .radial || bokehMode == .tiltShift {
+            if isEraserActive {
+                Divider().frame(height: 14)
+                Text(isVisionSelectMode ? "Click object to auto-select" : "Paint over area to erase")
+                    .font(.caption)
+                    .foregroundStyle(.red)
+            } else if bokehMode == .radial || bokehMode == .tiltShift {
                 Divider().frame(height: 14)
                 Text("Click image to move Bokeh focus")
                     .font(.caption)
@@ -247,5 +302,65 @@ public struct ComparisonCanvas: View {
             .padding(.vertical, 5)
             .background(accent ? Color.accentColor.opacity(0.85) : Color.black.opacity(0.65), in: Capsule())
             .foregroundColor(.white)
+    }
+
+    private func imageFitRect(for imageSize: CGSize, in canvasSize: CGSize) -> CGRect {
+        guard imageSize.width > 0, imageSize.height > 0, canvasSize.width > 0, canvasSize.height > 0 else {
+            return CGRect(origin: .zero, size: canvasSize)
+        }
+        let imgAspect = imageSize.width / imageSize.height
+        let canvasAspect = canvasSize.width / canvasSize.height
+        let fitW: CGFloat
+        let fitH: CGFloat
+        if imgAspect > canvasAspect {
+            fitW = canvasSize.width
+            fitH = canvasSize.width / imgAspect
+        } else {
+            fitH = canvasSize.height
+            fitW = canvasSize.height * imgAspect
+        }
+        return CGRect(
+            x: (canvasSize.width - fitW) / 2,
+            y: (canvasSize.height - fitH) / 2,
+            width: fitW,
+            height: fitH
+        )
+    }
+
+    private func normalizedImagePoint(from location: CGPoint, fitRect: CGRect, canvasSize: CGSize) -> CGPoint? {
+        guard fitRect.width > 0, fitRect.height > 0 else { return nil }
+        let ux = (location.x - panOffset.width - canvasSize.width / 2) / zoomScale + canvasSize.width / 2
+        let uy = (location.y - panOffset.height - canvasSize.height / 2) / zoomScale + canvasSize.height / 2
+        let nx = (ux - fitRect.origin.x) / fitRect.width
+        let ny = (uy - fitRect.origin.y) / fitRect.height
+        guard nx >= -0.02, nx <= 1.02, ny >= -0.02, ny <= 1.02 else { return nil }
+        return CGPoint(x: min(max(nx, 0), 1), y: min(max(ny, 0), 1))
+    }
+
+    private func drawStroke(_ points: [CGPoint], radius: CGFloat, in ctx: inout GraphicsContext, size: CGSize) {
+        guard !points.isEmpty else { return }
+        let diameter = max(3.0, radius * 2.0)
+        let color = Color.red.opacity(0.45)
+
+        if points.count == 1 {
+            let p = CGPoint(x: points[0].x * size.width, y: points[0].y * size.height)
+            let rect = CGRect(x: p.x - diameter / 2, y: p.y - diameter / 2, width: diameter, height: diameter)
+            ctx.fill(Path(ellipseIn: rect), with: .color(color))
+        } else {
+            var path = Path()
+            for (i, pt) in points.enumerated() {
+                let p = CGPoint(x: pt.x * size.width, y: pt.y * size.height)
+                if i == 0 {
+                    path.move(to: p)
+                } else {
+                    path.addLine(to: p)
+                }
+            }
+            ctx.stroke(
+                path,
+                with: .color(color),
+                style: StrokeStyle(lineWidth: diameter, lineCap: .round, lineJoin: .round)
+            )
+        }
     }
 }

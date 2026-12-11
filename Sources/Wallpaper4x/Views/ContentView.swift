@@ -8,10 +8,20 @@ public struct ContentView: View {
     @StateObject private var modelManager = CoreMLModelManager.shared
 
     @State private var sourceURL: URL?
+    @State private var rawOriginalCGImage: CGImage?
     @State private var originalNSImage: NSImage?
     @State private var sourceCGImage: CGImage?
     @State private var processedNSImage: NSImage?
     @State private var processedCGImage: CGImage?
+
+    @State private var isEraserActive = false
+    @State private var eraserEngineMode: EraserEngineMode = .metalGPU
+    @State private var isVisionSelectMode = false
+    @State private var eraserBrushRadius: Float = 0.03
+    @State private var eraserStrokes: [EraserStroke] = []
+    @State private var autoMaskCGImage: CGImage?
+    @State private var autoMaskPreviewNSImage: NSImage?
+    @State private var eraserUndoStack: [CGImage] = []
 
     @State private var scaleFactor: UpscaleFactor = .x4
     @State private var engineMode: UpscaleEngineMode = .metalGPU
@@ -49,6 +59,12 @@ public struct ContentView: View {
                 bokehMode: filters.bokehMode,
                 focusPointX: $filters.focusPointX,
                 focusPointY: $filters.focusPointY,
+                isEraserActive: isEraserActive,
+                eraserBrushRadius: eraserBrushRadius,
+                eraserStrokes: $eraserStrokes,
+                autoMaskPreview: autoMaskPreviewNSImage,
+                isVisionSelectMode: isVisionSelectMode,
+                onVisionSelectTap: { pt in selectSubjectWithVision(at: pt) },
                 onDropURL: loadImage(from:),
                 onOpenPicker: openImagePicker
             )
@@ -121,6 +137,9 @@ public struct ContentView: View {
         .onAppear {
             if !modelManager.installedModelIDs.isEmpty {
                 engineMode = .aiCoreML
+            }
+            if modelManager.isLamaInstalled {
+                eraserEngineMode = .aiCoreML
             }
         }
         .sheet(isPresented: $showModelSheet) {
@@ -227,7 +246,98 @@ public struct ContentView: View {
                         .font(.headline)
                 }
 
-                // 2. Bokeh & Depth
+                // 2. Smart Eraser (Metal GPU Inpainting + Vision)
+                GroupBox {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Toggle("Eraser Mode", isOn: $isEraserActive)
+                            .toggleStyle(.switch)
+                            .disabled(sourceCGImage == nil || isProcessing)
+
+                        if isEraserActive {
+                            Picker("Engine", selection: $eraserEngineMode) {
+                                ForEach(EraserEngineMode.allCases) { mode in
+                                    Text(mode.rawValue).tag(mode)
+                                }
+                            }
+                            .pickerStyle(.menu)
+
+                            if eraserEngineMode == .aiCoreML && !modelManager.isLamaInstalled {
+                                if let p = modelManager.downloadProgress[CoreMLModelManager.lamaModelID] {
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        ProgressView(value: p)
+                                        Text(modelManager.statusMessage)
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                } else {
+                                    Button("Download LaMa CoreML (187 MB)") {
+                                        Task {
+                                            do {
+                                                try await modelManager.downloadLamaInpaintModel()
+                                            } catch {
+                                                errorMessage = error.localizedDescription
+                                            }
+                                        }
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .controlSize(.small)
+                                }
+                            }
+
+                            Picker("Selection", selection: $isVisionSelectMode) {
+                                Text("Brush").tag(false)
+                                Text("1-Click Object (Vision)").tag(true)
+                            }
+                            .pickerStyle(.segmented)
+
+                            if !isVisionSelectMode {
+                                sliderRow("Brush Size", value: $eraserBrushRadius, range: 0.006...0.08, format: "%.3f")
+                            } else {
+                                Text("Click an object on the image to auto-select it.")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+
+                            HStack(spacing: 8) {
+                                Button(action: applySmartEraser) {
+                                    Label("Erase & Fill", systemImage: "eraser.fill")
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.small)
+                                .disabled((eraserStrokes.isEmpty && autoMaskCGImage == nil) || isProcessing)
+
+                                Button("Clear") {
+                                    eraserStrokes = []
+                                    autoMaskCGImage = nil
+                                    autoMaskPreviewNSImage = nil
+                                }
+                                .controlSize(.small)
+                                .disabled(eraserStrokes.isEmpty && autoMaskCGImage == nil)
+                            }
+                        }
+
+                        if !eraserUndoStack.isEmpty {
+                            HStack(spacing: 8) {
+                                Button("Undo Erase") {
+                                    undoLastErase()
+                                }
+                                .controlSize(.small)
+
+                                Button("Reset Original") {
+                                    resetToRawOriginal()
+                                }
+                                .controlSize(.small)
+                                .buttonStyle(.borderless)
+                            }
+                        }
+                    }
+                    .padding(4)
+                } label: {
+                    Label("Smart Eraser (Metal)", systemImage: "eraser")
+                        .font(.headline)
+                }
+
+                // 3. Bokeh & Depth
                 GroupBox {
                     VStack(alignment: .leading, spacing: 10) {
                         Picker("Bokeh Mode", selection: $filters.bokehMode) {
@@ -372,12 +482,153 @@ public struct ContentView: View {
             return
         }
         sourceURL = url
+        rawOriginalCGImage = cgImg
         originalNSImage = nsImg
         sourceCGImage = cgImg
         processedNSImage = nil
         processedCGImage = nil
         lastStatsText = nil
+        eraserUndoStack = []
+        eraserStrokes = []
+        autoMaskCGImage = nil
+        autoMaskPreviewNSImage = nil
+        isEraserActive = false
         runPipeline()
+    }
+
+    // MARK: - Smart Eraser Actions
+
+    private func selectSubjectWithVision(at normalizedPoint: CGPoint) {
+        guard let srcCG = sourceCGImage, !isProcessing else { return }
+        isProcessing = true
+        progress = 0.2
+        statusText = "Detecting object with Apple Vision…"
+
+        Task.detached(priority: .userInitiated) {
+            let maskCG = MetalInpainter.detectSubjectMask(in: srcCG, at: normalizedPoint)
+            await MainActor.run {
+                self.isProcessing = false
+                if let maskCG {
+                    self.autoMaskCGImage = maskCG
+                    self.autoMaskPreviewNSImage = NSImage(
+                        cgImage: maskCG,
+                        size: NSSize(width: maskCG.width, height: maskCG.height)
+                    )
+                    self.statusText = "Object selected"
+                } else {
+                    self.errorMessage = "No distinct foreground object detected at that point. Try painting with the Brush."
+                }
+            }
+        }
+    }
+
+    private func applySmartEraser() {
+        guard let srcCG = sourceCGImage else { return }
+        let strokes = eraserStrokes
+        let visionMask = autoMaskCGImage
+        guard !strokes.isEmpty || visionMask != nil else { return }
+
+        let chosenEngine = eraserEngineMode
+        let capturedManager = modelManager
+
+        isProcessing = true
+        progress = 0.05
+        statusText = chosenEngine == .aiCoreML
+            ? "Preparing LaMa CoreML on Neural Engine…"
+            : "Removing selection on Metal GPU…"
+
+        Task.detached(priority: .userInitiated) {
+            do {
+                let combinedMask = MetalInpainter.combineMask(
+                    strokes: strokes,
+                    visionMask: visionMask,
+                    width: srcCG.width,
+                    height: srcCG.height
+                )
+                guard let maskCG = combinedMask else {
+                    throw MetalEngineError.textureCreationFailed
+                }
+
+                let start = CFAbsoluteTimeGetCurrent()
+                let inpaintedCG: CGImage
+
+                if chosenEngine == .aiCoreML {
+                    guard let lamaModel = try await capturedManager.loadLamaInpaintModel() else {
+                        throw NSError(domain: "Wallpaper4x", code: -10, userInfo: [
+                            NSLocalizedDescriptionKey: "LaMa CoreML model is not installed yet. Click 'Download LaMa CoreML (187 MB)' in the Smart Eraser panel."
+                        ])
+                    }
+                    let coreMLInpainter = CoreMLInpainter()
+                    inpaintedCG = try coreMLInpainter.inpaint(
+                        sourceCGImage: srcCG,
+                        maskCGImage: maskCG,
+                        model: lamaModel
+                    ) { p, msg in
+                        Task { @MainActor in
+                            self.progress = p
+                            self.statusText = msg
+                        }
+                    }
+                } else {
+                    guard let inpainter = MetalInpainter.shared else {
+                        throw MetalEngineError.metalUnavailable
+                    }
+                    inpaintedCG = try inpainter.inpaint(
+                        sourceCGImage: srcCG,
+                        maskCGImage: maskCG
+                    ) { p, msg in
+                        Task { @MainActor in
+                            self.progress = p
+                            self.statusText = msg
+                        }
+                    }
+                }
+
+                let elapsed = CFAbsoluteTimeGetCurrent() - start
+                let nsOut = NSImage(cgImage: inpaintedCG, size: NSSize(width: inpaintedCG.width, height: inpaintedCG.height))
+
+                await MainActor.run {
+                    self.eraserUndoStack.append(srcCG)
+                    self.sourceCGImage = inpaintedCG
+                    self.originalNSImage = nsOut
+                    self.processedCGImage = nil
+                    self.processedNSImage = nil
+                    self.eraserStrokes = []
+                    self.autoMaskCGImage = nil
+                    self.autoMaskPreviewNSImage = nil
+                    self.lastStatsText = String(format: "Erased (%@) in %.2fs", chosenEngine == .aiCoreML ? "LaMa ANE" : "Metal", elapsed)
+                    self.isProcessing = false
+                }
+            } catch {
+                await MainActor.run {
+                    self.isProcessing = false
+                    self.errorMessage = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    private func undoLastErase() {
+        guard let prev = eraserUndoStack.popLast() else { return }
+        sourceCGImage = prev
+        originalNSImage = NSImage(cgImage: prev, size: NSSize(width: prev.width, height: prev.height))
+        processedCGImage = nil
+        processedNSImage = nil
+        eraserStrokes = []
+        autoMaskCGImage = nil
+        autoMaskPreviewNSImage = nil
+    }
+
+    private func resetToRawOriginal() {
+        guard let raw = rawOriginalCGImage else { return }
+        eraserUndoStack = []
+        sourceCGImage = raw
+        originalNSImage = NSImage(cgImage: raw, size: NSSize(width: raw.width, height: raw.height))
+        processedCGImage = nil
+        processedNSImage = nil
+        eraserStrokes = []
+        autoMaskCGImage = nil
+        autoMaskPreviewNSImage = nil
     }
 
     private func runPipeline() {

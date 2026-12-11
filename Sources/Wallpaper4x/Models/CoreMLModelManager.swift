@@ -62,8 +62,12 @@ public final class CoreMLModelManager: ObservableObject {
     @Published public var installedModelIDs: Set<String> = []
     @Published public var customModelURL: URL?
     @Published public var activeModelID: String = "realesrgan-x4v3"
+    @Published public var isLamaInstalled: Bool = false
+    @Published public var customInpaintModelURL: URL?
     @Published public var downloadProgress: [String: Double] = [:]
     @Published public var statusMessage: String = ""
+
+    public static let lamaModelID = "lama-inpaint"
 
     public let modelsDirectory: URL
 
@@ -85,6 +89,7 @@ public final class CoreMLModelManager: ObservableObject {
         if !found.contains(activeModelID), let first = found.first {
             activeModelID = first
         }
+        isLamaInstalled = (compiledModelURL(for: Self.lamaModelID) != nil || mlpackageURL(for: Self.lamaModelID) != nil || customInpaintModelURL != nil)
     }
 
     public func mlpackageURL(for modelID: String) -> URL? {
@@ -202,5 +207,86 @@ public final class CoreMLModelManager: ObservableObject {
         let dir = modelsDirectory.appendingPathComponent(modelID, isDirectory: true)
         try? FileManager.default.removeItem(at: dir)
         refreshInstalledModels()
+    }
+
+    // MARK: - LaMa CoreML Inpainting Model
+
+    public func loadLamaInpaintModel() async throws -> MLModel? {
+        if let customURL = customInpaintModelURL {
+            return try await compileAndLoad(at: customURL, cacheDir: modelsDirectory.appendingPathComponent("custom-inpaint", isDirectory: true))
+        }
+        if let compiled = compiledModelURL(for: Self.lamaModelID) {
+            return try await Task.detached(priority: .userInitiated) {
+                let config = MLModelConfiguration()
+                config.computeUnits = .all
+                return try MLModel(contentsOf: compiled, configuration: config)
+            }.value
+        }
+        if let pkg = mlpackageURL(for: Self.lamaModelID) {
+            let dir = modelsDirectory.appendingPathComponent(Self.lamaModelID, isDirectory: true)
+            return try await compileAndLoad(at: pkg, cacheDir: dir)
+        }
+        return nil
+    }
+
+    public func downloadLamaInpaintModel() async throws {
+        let modelID = Self.lamaModelID
+        downloadProgress[modelID] = 0.05
+        statusMessage = "Downloading LaMa CoreML (187 MB)…"
+
+        let base = "https://huggingface.co/mlboydaisuke/LaMa-CoreML/resolve/main/LaMa.mlpackage"
+        let files: [(remote: String, local: String, progressAfter: Double)] = [
+            ("\(base)/Manifest.json", "Manifest.json", 0.10),
+            ("\(base)/Data/com.apple.CoreML/model.mlmodel", "Data/com.apple.CoreML/model.mlmodel", 0.20),
+            ("\(base)/Data/com.apple.CoreML/weights/weight.bin", "Data/com.apple.CoreML/weights/weight.bin", 0.85)
+        ]
+
+        let targetDir = modelsDirectory.appendingPathComponent(modelID, isDirectory: true)
+        let pkgDir = targetDir.appendingPathComponent("LaMa.mlpackage", isDirectory: true)
+        try? FileManager.default.removeItem(at: targetDir)
+
+        do {
+            for item in files {
+                guard let url = URL(string: item.remote) else { continue }
+                let (tmpURL, response) = try await URLSession.shared.download(from: url)
+                if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                    throw NSError(domain: "Wallpaper4x", code: http.statusCode, userInfo: [
+                        NSLocalizedDescriptionKey: "Failed to download LaMa file (\(item.local)): HTTP \(http.statusCode)"
+                    ])
+                }
+                let destURL = pkgDir.appendingPathComponent(item.local)
+                try FileManager.default.createDirectory(at: destURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try FileManager.default.moveItem(at: tmpURL, to: destURL)
+                downloadProgress[modelID] = item.progressAfter
+            }
+
+            statusMessage = "Compiling LaMa for Apple Neural Engine…"
+            _ = try await compileAndLoad(at: pkgDir, cacheDir: targetDir)
+            downloadProgress[modelID] = nil
+            refreshInstalledModels()
+            statusMessage = "LaMa Inpainting ready on Neural Engine."
+        } catch {
+            downloadProgress[modelID] = nil
+            try? FileManager.default.removeItem(at: targetDir)
+            throw error
+        }
+    }
+
+    public func importCustomInpaintModel(url: URL) async throws {
+        let dir = modelsDirectory.appendingPathComponent("custom-inpaint", isDirectory: true)
+        try? FileManager.default.removeItem(at: dir)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let dest = dir.appendingPathComponent(url.lastPathComponent)
+        try FileManager.default.copyItem(at: url, to: dest)
+        customInpaintModelURL = dest
+        _ = try await compileAndLoad(at: dest, cacheDir: dir)
+        refreshInstalledModels()
+        statusMessage = "Custom CoreML Inpainting model ready."
+    }
+
+    public func deleteLamaInpaintModel() {
+        customInpaintModelURL = nil
+        deleteModel(Self.lamaModelID)
+        deleteModel("custom-inpaint")
     }
 }

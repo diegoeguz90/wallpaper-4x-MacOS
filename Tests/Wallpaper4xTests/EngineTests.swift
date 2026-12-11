@@ -108,4 +108,72 @@ struct EngineTests {
         #expect(result.height == 180)
         #expect(result.elapsedSeconds > 0)
     }
+
+    @Test func metalSmartEraserInpainting() throws {
+        guard let inpainter = MetalInpainter.shared else {
+            return
+        }
+
+        let w = 128
+        let h = 128
+        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB)!
+        var pixels = [UInt8](repeating: 0, count: w * h * 4)
+        for y in 0..<h {
+            for x in 0..<w {
+                let idx = (y * w + x) * 4
+                let inRedBox = (x >= 50 && x < 78 && y >= 50 && y < 78)
+                if inRedBox {
+                    pixels[idx + 0] = 240
+                    pixels[idx + 1] = 20
+                    pixels[idx + 2] = 20
+                } else {
+                    pixels[idx + 0] = 35
+                    pixels[idx + 1] = 110
+                    pixels[idx + 2] = 225
+                }
+                pixels[idx + 3] = 255
+            }
+        }
+        let ctx = CGContext(
+            data: &pixels,
+            width: w,
+            height: h,
+            bitsPerComponent: 8,
+            bytesPerRow: w * 4,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+        )!
+        let srcCG = ctx.makeImage()!
+
+        let stroke = EraserStroke(
+            points: [CGPoint(x: 0.4, y: 0.5), CGPoint(x: 0.6, y: 0.5)],
+            normalizedRadius: 0.14
+        )
+        let maskCG = MetalInpainter.rasterizeStrokes([stroke], width: w, height: h)
+        #expect(maskCG != nil)
+
+        let outCG = try inpainter.inpaint(sourceCGImage: srcCG, maskCGImage: maskCG!)
+        #expect(outCG.width == w)
+        #expect(outCG.height == h)
+
+        // Verify the center red box was replaced with surrounding blue
+        var centerPx = [UInt8](repeating: 0, count: 4)
+        let sampleCtx = CGContext(
+            data: &centerPx,
+            width: 1,
+            height: 1,
+            bitsPerComponent: 8,
+            bytesPerRow: 4,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+        )!
+        sampleCtx.draw(outCG, in: CGRect(x: -64, y: -64, width: w, height: h))
+        #expect(centerPx[2] > centerPx[0] + 80)
+    }
+
+    @Test func coreMLInpainterInitialization() {
+        let inpainter = CoreMLInpainter()
+        _ = inpainter
+        #expect(EraserEngineMode.allCases.count == 2)
+    }
 }
