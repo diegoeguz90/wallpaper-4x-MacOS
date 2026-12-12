@@ -189,6 +189,11 @@ public final class CoreMLModelManager: ObservableObject {
         refreshInstalledModels()
         activeModelID = descriptor.id
         statusMessage = "\(descriptor.displayName) ready on Neural Engine."
+        NotificationManager.shared.notify(
+            title: "AI Model Ready",
+            message: "\(descriptor.displayName) compiled for Apple Neural Engine.",
+            kind: .success
+        )
     }
 
     public func importCustomModel(url: URL) async throws {
@@ -201,6 +206,11 @@ public final class CoreMLModelManager: ObservableObject {
         activeModelID = "custom"
         _ = try await compileAndLoad(at: dest, cacheDir: dir)
         statusMessage = "Custom CoreML model ready."
+        NotificationManager.shared.notify(
+            title: "Custom Model Ready",
+            message: "\(url.lastPathComponent) compiled for Apple Neural Engine.",
+            kind: .success
+        )
     }
 
     public func deleteModel(_ modelID: String) {
@@ -265,9 +275,19 @@ public final class CoreMLModelManager: ObservableObject {
             downloadProgress[modelID] = nil
             refreshInstalledModels()
             statusMessage = "LaMa Inpainting ready on Neural Engine."
+            NotificationManager.shared.notify(
+                title: "LaMa Inpainting Ready",
+                message: "LaMa CoreML model compiled for Apple Neural Engine.",
+                kind: .success
+            )
         } catch {
             downloadProgress[modelID] = nil
             try? FileManager.default.removeItem(at: targetDir)
+            NotificationManager.shared.notify(
+                title: "Model Download Failed",
+                message: error.localizedDescription,
+                kind: .error
+            )
             throw error
         }
     }
@@ -282,6 +302,11 @@ public final class CoreMLModelManager: ObservableObject {
         _ = try await compileAndLoad(at: dest, cacheDir: dir)
         refreshInstalledModels()
         statusMessage = "Custom CoreML Inpainting model ready."
+        NotificationManager.shared.notify(
+            title: "Custom Inpaint Model Ready",
+            message: "\(url.lastPathComponent) compiled for Apple Neural Engine.",
+            kind: .success
+        )
     }
 
     public func deleteLamaInpaintModel() {

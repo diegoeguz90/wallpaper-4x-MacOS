@@ -6,10 +6,12 @@ import UniformTypeIdentifiers
 
 public struct ContentView: View {
     @StateObject private var modelManager = CoreMLModelManager.shared
+    @StateObject private var notificationManager = NotificationManager.shared
 
     @State private var sourceURL: URL?
     @State private var rawOriginalCGImage: CGImage?
     @State private var originalNSImage: NSImage?
+    @State private var adaptedOriginalNSImage: NSImage?
     @State private var sourceCGImage: CGImage?
     @State private var processedNSImage: NSImage?
     @State private var processedCGImage: CGImage?
@@ -40,7 +42,11 @@ public struct ContentView: View {
 
     @State private var showModelSheet = false
     @State private var showExportSheet = false
+    @State private var showNotificationsPopover = false
+    @State private var isShowingLivePreview = false
     @State private var currentTask: Task<Void, Never>?
+    @State private var previewTask: Task<Void, Never>?
+    @State private var adaptOriginalTask: Task<Void, Never>?
 
     private let hardware = HardwareCapabilities.current()
     private let processor = WallpaperProcessor()
@@ -52,7 +58,9 @@ public struct ContentView: View {
             // Main Interactive Canvas
             ComparisonCanvas(
                 originalImage: originalNSImage,
+                adaptedOriginalImage: adaptedOriginalNSImage,
                 processedImage: processedNSImage,
+                isLivePreview: isShowingLivePreview,
                 isProcessing: isProcessing,
                 progress: progress,
                 statusText: statusText,
@@ -69,6 +77,15 @@ public struct ContentView: View {
                 onOpenPicker: openImagePicker
             )
             .frame(minWidth: 580, maxWidth: .infinity, maxHeight: .infinity)
+            .overlay(alignment: .top) {
+                if let toast = notificationManager.currentToast {
+                    ToastBannerView(item: toast) {
+                        notificationManager.dismissToast()
+                    }
+                    .padding(.top, 14)
+                    .padding(.horizontal, 16)
+                }
+            }
 
             Divider()
 
@@ -132,6 +149,19 @@ public struct ContentView: View {
                     Label("Export", systemImage: "square.and.arrow.up")
                 }
                 .disabled(processedCGImage == nil || isProcessing)
+
+                Button(action: { showNotificationsPopover.toggle() }) {
+                    Label(
+                        "Notifications",
+                        systemImage: notificationManager.isSystemNotificationsEnabled
+                            ? (notificationManager.recentNotifications.isEmpty ? "bell" : "bell.badge")
+                            : "bell.slash"
+                    )
+                }
+                .help("Notification settings & recent activity")
+                .popover(isPresented: $showNotificationsPopover, arrowEdge: .top) {
+                    notificationsPopover
+                }
             }
         }
         .onAppear {
@@ -141,6 +171,21 @@ public struct ContentView: View {
             if modelManager.isLamaInstalled {
                 eraserEngineMode = .aiCoreML
             }
+        }
+        .onChange(of: filters) { _, _ in
+            scheduleLivePreview()
+        }
+        .onChange(of: fitMode) { _, _ in
+            updateAdaptedOriginal()
+            scheduleLivePreview()
+        }
+        .onChange(of: selectedTarget) { _, _ in
+            updateAdaptedOriginal()
+            scheduleLivePreview()
+        }
+        .onChange(of: colorSpaceOption) { _, _ in
+            updateAdaptedOriginal()
+            scheduleLivePreview()
         }
         .sheet(isPresented: $showModelSheet) {
             ModelManagerSheet(manager: modelManager)
@@ -493,6 +538,7 @@ public struct ContentView: View {
         autoMaskCGImage = nil
         autoMaskPreviewNSImage = nil
         isEraserActive = false
+        updateAdaptedOriginal()
         runPipeline()
     }
 
@@ -593,16 +639,27 @@ public struct ContentView: View {
                     self.originalNSImage = nsOut
                     self.processedCGImage = nil
                     self.processedNSImage = nil
+                    self.updateAdaptedOriginal()
                     self.eraserStrokes = []
                     self.autoMaskCGImage = nil
                     self.autoMaskPreviewNSImage = nil
                     self.lastStatsText = String(format: "Erased (%@) in %.2fs", chosenEngine == .aiCoreML ? "LaMa ANE" : "Metal", elapsed)
                     self.isProcessing = false
+                    self.notificationManager.notify(
+                        title: "Smart Eraser Complete",
+                        message: String(format: "Removed selection using %@ in %.2fs", chosenEngine == .aiCoreML ? "LaMa ANE" : "Metal GPU", elapsed),
+                        kind: .success
+                    )
                 }
             } catch {
                 await MainActor.run {
                     self.isProcessing = false
                     self.errorMessage = error.localizedDescription
+                    self.notificationManager.notify(
+                        title: "Smart Eraser Failed",
+                        message: error.localizedDescription,
+                        kind: .error
+                    )
                 }
             }
         }
@@ -617,6 +674,7 @@ public struct ContentView: View {
         eraserStrokes = []
         autoMaskCGImage = nil
         autoMaskPreviewNSImage = nil
+        updateAdaptedOriginal()
     }
 
     private func resetToRawOriginal() {
@@ -629,11 +687,86 @@ public struct ContentView: View {
         eraserStrokes = []
         autoMaskCGImage = nil
         autoMaskPreviewNSImage = nil
+        updateAdaptedOriginal()
+    }
+
+    private func updateAdaptedOriginal() {
+        guard let srcCG = sourceCGImage else {
+            adaptedOriginalNSImage = nil
+            return
+        }
+        adaptOriginalTask?.cancel()
+
+        if fitMode == .originalScaled {
+            adaptedOriginalNSImage = originalNSImage
+            return
+        }
+
+        let capturedTarget = selectedTarget
+        let capturedFit = fitMode
+        let capturedCS = colorSpaceOption
+        let capturedProcessor = processor
+
+        adaptOriginalTask = Task.detached(priority: .userInitiated) {
+            guard let adaptedCG = capturedProcessor.renderAdaptedOriginal(
+                sourceCGImage: srcCG,
+                displayTarget: capturedTarget,
+                fitMode: capturedFit,
+                colorSpaceOption: capturedCS
+            ) else { return }
+
+            guard !Task.isCancelled else { return }
+            let adaptedNS = NSImage(
+                cgImage: adaptedCG,
+                size: NSSize(width: adaptedCG.width, height: adaptedCG.height)
+            )
+            await MainActor.run {
+                self.adaptedOriginalNSImage = adaptedNS
+            }
+        }
+    }
+
+    private func scheduleLivePreview() {
+        guard let srcCG = sourceCGImage, !isProcessing, !isEraserActive else { return }
+        previewTask?.cancel()
+
+        let capturedFilters = filters
+        let capturedTarget = selectedTarget
+        let capturedFit = fitMode
+        let capturedCS = colorSpaceOption
+        let capturedProcessor = processor
+
+        previewTask = Task.detached(priority: .userInitiated) {
+            try? await Task.sleep(nanoseconds: 90_000_000) // 90ms debounce
+            guard !Task.isCancelled else { return }
+
+            guard let previewCG = capturedProcessor.renderLivePreview(
+                sourceCGImage: srcCG,
+                filters: capturedFilters,
+                displayTarget: capturedTarget,
+                fitMode: capturedFit,
+                colorSpaceOption: capturedCS
+            ) else { return }
+
+            guard !Task.isCancelled else { return }
+            let previewNS = NSImage(
+                cgImage: previewCG,
+                size: NSSize(width: previewCG.width, height: previewCG.height)
+            )
+            await MainActor.run {
+                guard !self.isProcessing else { return }
+                self.processedNSImage = previewNS
+                self.processedCGImage = nil
+                self.isShowingLivePreview = true
+            }
+        }
     }
 
     private func runPipeline() {
         guard let srcCG = sourceCGImage else { return }
+        previewTask?.cancel()
         currentTask?.cancel()
+        isShowingLivePreview = false
         isProcessing = true
         progress = 0.05
         statusText = "Starting pipeline on \(hardware.gpuName)..."
@@ -680,8 +813,14 @@ public struct ContentView: View {
                 await MainActor.run {
                     self.processedCGImage = result.cgImage
                     self.processedNSImage = nsOut
+                    self.isShowingLivePreview = false
                     self.lastStatsText = String(format: "%dx%d in %.2fs", result.width, result.height, result.elapsedSeconds)
                     self.isProcessing = false
+                    self.notificationManager.notify(
+                        title: "Enhancement Complete",
+                        message: String(format: "%d×%d ready in %.2fs", result.width, result.height, result.elapsedSeconds),
+                        kind: .success
+                    )
                 }
             } catch is CancellationError {
                 await MainActor.run {
@@ -692,6 +831,11 @@ public struct ContentView: View {
                 await MainActor.run {
                     self.isProcessing = false
                     self.errorMessage = error.localizedDescription
+                    self.notificationManager.notify(
+                        title: "Enhancement Failed",
+                        message: error.localizedDescription,
+                        kind: .error
+                    )
                 }
             }
         }
@@ -705,8 +849,97 @@ public struct ContentView: View {
                 targetScreenName: selectedTarget.isConnectedScreen ? selectedTarget.name : nil
             )
             lastStatsText = "Wallpaper applied (\(url.lastPathComponent))"
+            notificationManager.notify(
+                title: "Desktop Wallpaper Updated",
+                message: "Applied to \(selectedTarget.isConnectedScreen ? selectedTarget.name : "Main Display")",
+                kind: .success
+            )
         } catch {
             errorMessage = error.localizedDescription
+            notificationManager.notify(
+                title: "Wallpaper Failed",
+                message: error.localizedDescription,
+                kind: .error
+            )
         }
+    }
+
+    private var notificationsPopover: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Label("Notifications", systemImage: "bell.badge")
+                    .font(.headline)
+                Spacer()
+                Button("Test") {
+                    notificationManager.sendTestNotification()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+                if !notificationManager.recentNotifications.isEmpty {
+                    Button("Clear") {
+                        notificationManager.clearHistory()
+                    }
+                    .buttonStyle(.borderless)
+                    .font(.caption)
+                }
+            }
+
+            Toggle("macOS System Notifications", isOn: $notificationManager.isSystemNotificationsEnabled)
+                .toggleStyle(.switch)
+                .font(.subheadline)
+
+            if notificationManager.isBundledApp && notificationManager.authorizationStatus == .denied {
+                HStack(spacing: 6) {
+                    Text("Notifications are disabled in System Settings.")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                    Spacer()
+                    Button("Open Settings") {
+                        notificationManager.openSystemNotificationSettings()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                }
+            }
+
+            Divider()
+
+            if notificationManager.recentNotifications.isEmpty {
+                Text("No recent notifications.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .center)
+                    .padding(.vertical, 16)
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 8) {
+                        ForEach(notificationManager.recentNotifications) { item in
+                            HStack(alignment: .top, spacing: 8) {
+                                Image(systemName: item.kind.systemImage)
+                                    .foregroundStyle(item.kind.accentColor)
+                                    .font(.caption)
+                                    .padding(.top, 2)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(item.title)
+                                        .font(.caption.weight(.semibold))
+                                    Text(item.message)
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(2)
+                                }
+                                Spacer()
+                                Text(item.timestamp, style: .time)
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(.tertiary)
+                            }
+                            .padding(.vertical, 2)
+                        }
+                    }
+                }
+                .frame(maxHeight: 220)
+            }
+        }
+        .padding(14)
+        .frame(width: 320)
     }
 }

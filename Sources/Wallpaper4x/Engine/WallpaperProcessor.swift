@@ -89,6 +89,78 @@ public final class WallpaperProcessor: @unchecked Sendable {
         )
     }
 
+    /// Fast GPU preview of filters, Bokeh, and wallpaper framing on a downscaled copy of the source.
+    public func renderLivePreview(
+        sourceCGImage: CGImage,
+        filters: FilterSettings,
+        displayTarget: DisplayTarget,
+        fitMode: WallpaperFitMode,
+        colorSpaceOption: ColorSpaceOption,
+        maxDimension: CGFloat = 1100
+    ) -> CGImage? {
+        let srcW = CGFloat(sourceCGImage.width)
+        let srcH = CGFloat(sourceCGImage.height)
+        guard srcW > 0, srcH > 0 else { return nil }
+
+        var baseCI = CIImage(cgImage: sourceCGImage)
+        let longEdge = max(srcW, srcH)
+        if longEdge > maxDimension {
+            let scale = maxDimension / longEdge
+            baseCI = filterPipeline.resizeLanczos(
+                baseCI,
+                to: CGSize(width: (srcW * scale).rounded(), height: (srcH * scale).rounded())
+            )
+        }
+
+        let filteredCI = filterPipeline.applyFilters(to: baseCI, settings: filters)
+        let previewTarget = scaledPreviewTarget(for: displayTarget, maxDimension: maxDimension)
+        let fittedCI = filterPipeline.fitForWallpaper(filteredCI, target: previewTarget, fitMode: fitMode)
+        return filterPipeline.renderToCGImage(fittedCI, colorSpace: colorSpaceOption.cgColorSpace)
+    }
+
+    /// Adapts the raw input image to the same display aspect ratio and framing as the processed output
+    /// (without upscaling or enhancement filters) so Before/After comparisons align 1:1.
+    public func renderAdaptedOriginal(
+        sourceCGImage: CGImage,
+        displayTarget: DisplayTarget,
+        fitMode: WallpaperFitMode,
+        colorSpaceOption: ColorSpaceOption,
+        maxDimension: CGFloat = 1100
+    ) -> CGImage? {
+        if fitMode == .originalScaled {
+            return sourceCGImage
+        }
+        let srcW = CGFloat(sourceCGImage.width)
+        let srcH = CGFloat(sourceCGImage.height)
+        guard srcW > 0, srcH > 0 else { return nil }
+
+        var baseCI = CIImage(cgImage: sourceCGImage)
+        let longEdge = max(srcW, srcH)
+        if longEdge > maxDimension {
+            let scale = maxDimension / longEdge
+            baseCI = filterPipeline.resizeLanczos(
+                baseCI,
+                to: CGSize(width: (srcW * scale).rounded(), height: (srcH * scale).rounded())
+            )
+        }
+
+        let previewTarget = scaledPreviewTarget(for: displayTarget, maxDimension: maxDimension)
+        let fittedCI = filterPipeline.fitForWallpaper(baseCI, target: previewTarget, fitMode: fitMode)
+        return filterPipeline.renderToCGImage(fittedCI, colorSpace: colorSpaceOption.cgColorSpace)
+    }
+
+    private func scaledPreviewTarget(for displayTarget: DisplayTarget, maxDimension: CGFloat) -> DisplayTarget {
+        let maxDisplayEdge = CGFloat(max(displayTarget.width, displayTarget.height))
+        let scale = maxDisplayEdge > 0 ? min(1.0, maxDimension / maxDisplayEdge) : 1.0
+        return DisplayTarget(
+            id: displayTarget.id,
+            name: displayTarget.name,
+            width: max(320, Int((CGFloat(displayTarget.width) * scale).rounded())),
+            height: max(200, Int((CGFloat(displayTarget.height) * scale).rounded())),
+            isConnectedScreen: displayTarget.isConnectedScreen
+        )
+    }
+
     // MARK: - High-Quality Export & Wallpaper Application
 
     public static func exportImage(

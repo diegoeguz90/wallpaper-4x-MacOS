@@ -54,9 +54,21 @@ cat > "$APP_BUNDLE/Contents/Info.plist" << 'PLIST'
     <true/>
     <key>NSSupportsAutomaticGraphicsSwitching</key>
     <false/>
+    <key>NSUserNotificationAlertStyle</key>
+    <string>banner</string>
 </dict>
 </plist>
 PLIST
+
+echo "🔏 Ad-hoc signing $APP_BUNDLE for macOS Notification Center..."
+codesign --force --deep --sign - "$APP_BUNDLE"
+
+if [ -d "/Applications/$APP_NAME.app" ]; then
+    echo "📲 Updating /Applications/$APP_NAME.app..."
+    rm -rf "/Applications/$APP_NAME.app"
+    ditto "$APP_BUNDLE" "/Applications/$APP_NAME.app"
+    /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "/Applications/$APP_NAME.app" || true
+fi
 
 echo "✅ Built: $APP_BUNDLE"
 echo "   Run with: open \"$APP_BUNDLE\""

@@ -154,9 +154,11 @@ public final class FilterPipeline: @unchecked Sendable {
     private func makeBokehBlurred(_ image: CIImage, settings: FilterSettings) -> CIImage {
         let extent = image.extent
         let clamped = image.clampedToExtent()
+        // Scale bokeh radius proportionally so 4K/5K/6K upscales match preview blur strength.
+        let resolutionScale = max(1.0, Float(max(extent.width, extent.height)) / 1400.0)
         let bokeh = CIFilter.bokehBlur()
         bokeh.inputImage = clamped
-        bokeh.radius = settings.bokehRadius
+        bokeh.radius = min(settings.bokehRadius * resolutionScale, 120.0)
         bokeh.ringAmount = settings.bokehRingAmount
         bokeh.ringSize = 0.15
         bokeh.softness = settings.bokehSoftness

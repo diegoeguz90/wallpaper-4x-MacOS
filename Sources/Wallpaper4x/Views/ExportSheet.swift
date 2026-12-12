@@ -52,8 +52,18 @@ public struct ExportSheet: View {
                             targetScreenName: displayTarget.isConnectedScreen ? displayTarget.name : nil
                         )
                         statusMessage = "Applied wallpaper: \(url.lastPathComponent)"
+                        NotificationManager.shared.notify(
+                            title: "Desktop Wallpaper Updated",
+                            message: "Applied to \(displayTarget.isConnectedScreen ? displayTarget.name : "Main Display")",
+                            kind: .success
+                        )
                     } catch {
                         statusMessage = "Error: \(error.localizedDescription)"
+                        NotificationManager.shared.notify(
+                            title: "Wallpaper Failed",
+                            message: error.localizedDescription,
+                            kind: .error
+                        )
                     }
                 }
                 .buttonStyle(.bordered)
@@ -77,9 +87,19 @@ public struct ExportSheet: View {
         if panel.runModal() == .OK, let url = panel.url {
             do {
                 try WallpaperProcessor.exportImage(processedCGImage, to: url, format: selectedFormat)
+                NotificationManager.shared.notify(
+                    title: "Wallpaper Exported",
+                    message: "Saved \(url.lastPathComponent) (\(selectedFormat.rawValue))",
+                    kind: .success
+                )
                 dismiss()
             } catch {
                 statusMessage = "Export failed: \(error.localizedDescription)"
+                NotificationManager.shared.notify(
+                    title: "Export Failed",
+                    message: error.localizedDescription,
+                    kind: .error
+                )
             }
         }
     }

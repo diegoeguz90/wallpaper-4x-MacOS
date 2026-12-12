@@ -3,7 +3,9 @@ import UniformTypeIdentifiers
 
 public struct ComparisonCanvas: View {
     let originalImage: NSImage?
+    let adaptedOriginalImage: NSImage?
     let processedImage: NSImage?
+    let isLivePreview: Bool
     let isProcessing: Bool
     let progress: Double
     let statusText: String
@@ -33,7 +35,8 @@ public struct ComparisonCanvas: View {
             if let original = originalImage {
                 GeometryReader { geo in
                     let canvasSize = geo.size
-                    let displayImage = isEraserActive ? original : (processedImage ?? original)
+                    let beforeImage = adaptedOriginalImage ?? original
+                    let displayImage = isEraserActive ? original : (processedImage ?? beforeImage)
                     let fitRect = imageFitRect(for: original.size, in: canvasSize)
 
                     ZStack {
@@ -50,7 +53,7 @@ public struct ComparisonCanvas: View {
 
                         // Before (Original) Layer clipped to splitRatio
                         if !isEraserActive, processedImage != nil {
-                            Image(nsImage: original)
+                            Image(nsImage: beforeImage)
                                 .resizable()
                                 .aspectRatio(contentMode: .fit)
                                 .frame(width: canvasSize.width, height: canvasSize.height)
@@ -175,8 +178,11 @@ public struct ComparisonCanvas: View {
                     }
                     .overlay(alignment: .topTrailing) {
                         if let proc = processedImage {
-                            badge("ENHANCED \(Int(proc.size.width))×\(Int(proc.size.height))", accent: true)
-                                .padding(12)
+                            badge(
+                                isLivePreview ? "LIVE PREVIEW" : "ENHANCED \(Int(proc.size.width))×\(Int(proc.size.height))",
+                                accent: !isLivePreview
+                            )
+                            .padding(12)
                         }
                     }
                     .overlay(alignment: .bottom) {

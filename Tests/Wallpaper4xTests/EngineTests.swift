@@ -176,4 +176,63 @@ struct EngineTests {
         _ = inpainter
         #expect(EraserEngineMode.allCases.count == 2)
     }
+
+    @Test @MainActor func notificationManagerToastAndHistory() {
+        let manager = NotificationManager.shared
+        manager.clearHistory()
+        manager.dismissToast()
+
+        manager.notify(
+            title: "Test Complete",
+            message: "4x upscale finished",
+            kind: .success,
+            sendSystemNotification: true,
+            autoDismissAfter: 0
+        )
+
+        #expect(manager.currentToast?.title == "Test Complete")
+        #expect(manager.recentNotifications.count == 1)
+
+        manager.dismissToast()
+        #expect(manager.currentToast == nil)
+        manager.clearHistory()
+        #expect(manager.recentNotifications.isEmpty)
+    }
+
+    @Test func adaptedOriginalMatchesPreviewDimensions() {
+        let processor = WallpaperProcessor()
+        // Portrait source (3:4) vs widescreen display target (16:9)
+        let src = makeTestCGImage(width: 90, height: 120)
+        let target = DisplayTarget(id: "test-16-9", name: "Test 16:9", width: 3840, height: 2160, isConnectedScreen: false)
+        let filters = FilterSettings()
+
+        for mode in [WallpaperFitMode.fillCrop, .fitContain, .bokehAmbientPad] {
+            let adapted = processor.renderAdaptedOriginal(
+                sourceCGImage: src,
+                displayTarget: target,
+                fitMode: mode,
+                colorSpaceOption: .displayP3
+            )
+            let preview = processor.renderLivePreview(
+                sourceCGImage: src,
+                filters: filters,
+                displayTarget: target,
+                fitMode: mode,
+                colorSpaceOption: .displayP3
+            )
+            #expect(adapted != nil)
+            #expect(preview != nil)
+            #expect(adapted?.width == preview?.width)
+            #expect(adapted?.height == preview?.height)
+        }
+
+        let uncropped = processor.renderAdaptedOriginal(
+            sourceCGImage: src,
+            displayTarget: target,
+            fitMode: .originalScaled,
+            colorSpaceOption: .displayP3
+        )
+        #expect(uncropped?.width == 90)
+        #expect(uncropped?.height == 120)
+    }
 }
